@@ -1,6 +1,12 @@
 # Releasing iclient
 
-kazetsukaimiko calls each release: the tag, the GitHub Release, the `packages` environment and its approval, and any deploy from a workstation.
+The owning team decides when iclient has enough substance to release. Three separate things follow, each with who does it:
+
+1. The release decision, by the owning team.
+2. Pushing the `MAJOR.MINOR.PATCH` tag. Until the proposed tag ruleset is applied, anyone with write access to the repository can push it. Who pushes the first tag, `0.1.0`, is not yet decided ([iclient#13](https://github.com/kazetsukaimiko/iclient/issues/13)).
+3. Approving the protected `packages` deployment, by kazetsukaimiko alone.
+
+This guide grants no permissions and changes no repository settings.
 
 ## Before this workflow is on main
 
@@ -10,17 +16,17 @@ kazetsukaimiko creates the environment (Settings, Environments) with:
 
 - Required reviewer: kazetsukaimiko, and nobody else. A second user or a team can approve alone, and the release check rejects that.
 - Deployment branches and tags: a tag rule that allows `MAJOR.MINOR.PATCH` (for example `*.*.*`, which the release check then narrows to three numeric parts).
-- Prevent self-review: off. The person who pushes the tag is the person who approves the deployment.
+- Prevent self-review: off. With the setting off, kazetsukaimiko can approve the deployment when they pushed the tag and when someone else pushed it.
 
 The release check reads the required reviewers through the API. The pull request records the environment's tag rule and its prevent-self-review setting, also read through the API, before merge.
 
 ## Calling a release
 
 1. `main` contains the commit to publish. The commit is `66b24c1` or a later commit on `main`.
-2. kazetsukaimiko pushes a tag `MAJOR.MINOR.PATCH` with no `v` prefix, on that commit. The first release is `0.1.0`.
+2. A tag `MAJOR.MINOR.PATCH` with no `v` prefix is pushed on that commit. The first release is `0.1.0`. Who pushes that first tag is not yet decided ([iclient#13](https://github.com/kazetsukaimiko/iclient/issues/13)). Pushing the tag only starts verification: the `check` job checks the tag form, ancestry of `main`, and the `packages` environment's reviewers, then runs `./mvnw -B verify` and the credential-free publish check.
 3. `.github/workflows/publish-release.yml` runs on that tag.
 4. The `check` job has `contents: read` and `actions: read`. It refuses a tag that is not three numeric parts, a tagged commit that is not an ancestor of `origin/main`, and a `packages` environment whose required reviewers are anything other than kazetsukaimiko alone. It then runs `./mvnw -B verify` and the same deploy against a temporary `file://` repository.
-5. When that job is green, the `deploy` job asks kazetsukaimiko to approve the `packages` deployment. That job has `contents: read` and `packages: write`, and it is the job that uploads. Its token is the job's own `GITHUB_TOKEN`.
+5. When that job is green, the `deploy` job asks kazetsukaimiko to approve the `packages` deployment. Nothing is published until that approval, whoever pushed the tag. That job has `contents: read` and `packages: write`, and it is the job that uploads. Its token is the job's own `GITHUB_TOKEN`.
 6. The deploy sets every module to the tag with `versions-maven-plugin` `2.18.0` (`-DprocessAllModules=true`) and uploads with:
 
    ```
@@ -30,6 +36,10 @@ The release check reads the required reviewers through the API. The pull request
    `deployAtEnd` holds every upload until the reactor has built, so a failed build or verify uploads nothing. The repository id is `github` for all 15 modules, including the three BOMs that have no parent. The root pom's `distributionManagement` block is the same URL, kept for reference; the command line is what publishes.
 
 Pull requests and pushes to `main` run `.github/workflows/ci.yml` only. That workflow's permission is `contents: read`.
+
+## Proposed tag ruleset
+
+[iclient#19](https://github.com/kazetsukaimiko/iclient/issues/19) proposes a tag ruleset that would let only kazetsukaimiko create, update or delete `MAJOR.MINOR.PATCH` tags. The ruleset is proposed and not applied. Until it is applied, anyone with write access to the repository can push a matching tag, and the `packages` approval is the gate on publishing.
 
 ## Coordinates
 
