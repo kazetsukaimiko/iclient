@@ -1,0 +1,52 @@
+name: ci-notify-openbot
+
+# After CI or publishing completes, POST a signed OpenBot envelope to GitBot's
+# routine. A workflow_run job runs this file and the sender as they are on
+# main. It checks out no pull request code and downloads no artifact.
+# The two secrets live in the openbot-notify environment, limited to main.
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Publish the release
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  notify:
+    # Runs from forks are not the team's to act on. Skipped and neutral runs
+    # carry nothing to do.
+    if: >-
+      github.repository == 'kazetsukaimiko/iclient' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'neutral'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: openbot-notify
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: POST OpenBot
+        env:
+          OPENBOT_WEBHOOK_URL: ${{ secrets.OPENBOT_WEBHOOK_URL }}
+          OPENBOT_SIGNING_SECRET: ${{ secrets.OPENBOT_SIGNING_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          HTML_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_NAME: ${{ github.event.workflow_run.event }}
+          ACTOR: ${{ github.event.workflow_run.actor.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/ci_notify_openbot.py
