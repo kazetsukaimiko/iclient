@@ -50,4 +50,6 @@ jobs:
           ACTOR: ${{ github.event.workflow_run.actor.login }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           REPO: ${{ github.repository }}
+          COMPLETED_AT: ${{ github.event.workflow_run.updated_at }}
+          PULL_REQUESTS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: python3 .github/scripts/ci_notify_openbot.py

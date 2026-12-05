@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """POST a signed OpenBot envelope after a workflow run completes.
 
-The pull request is the open one whose head is this commit. A merged pull
-request for the same commit is left out, so a main SHA is not reported as the
-last merged pull request. The envelope is the one freedriver-web sends.
+A CI notice names a pull request only when GitHub confirms exactly one open pull
+request of this repository with this commit as its head: the one the run is
+associated with, or else the only one found for the commit. A push to main with
+no such pull request names none. A release run names none. Anything ambiguous,
+and any failed lookup, is deferred: the job fails and nothing is sent, so the
+delivery id is still unused when the sender job is re-run.
 
-One notice has one delivery id and one body. A transport failure or a 429, 502,
-503 or 504 answer is retried a bounded number of times with that id and body and
-a fresh timestamp and signature, so a notice the receiver already saved is
-answered 200 and starts no second run. Certificates stay verified; a
-certificate failure and every other answer are not retried.
+One notice has one delivery id and one body, both taken from the watched run and
+its completion time. A run that completed seven days ago or earlier is skipped,
+because the receiver no longer remembers older delivery ids. Certificates stay
+verified. The envelope is the one freedriver-web sends.
 """
 
 from __future__ import annotations
@@ -24,19 +26,16 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+RELEASE_WORKFLOW = "Publish the release"
+DEFAULT_BRANCH = "main"
+RECEIPT_WINDOW = timedelta(days=7)
+PAGE = 100
 
 
-def select_open_pr(pulls: object, sha: str) -> dict | None:
-    if not isinstance(pulls, list):
-        return None
-    for pr in pulls:
-        if not isinstance(pr, dict) or pr.get("state") != "open":
-            continue
-        head = ((pr.get("head") or {}).get("sha")) or ""
-        if head == sha:
-            return pr
-    return None
+class Deferred(Exception):
+    """The notice cannot be sent truthfully yet. The message holds no response body."""
 
 
 def die(message: str, code: int = 2) -> None:
@@ -44,9 +43,9 @@ def die(message: str, code: int = 2) -> None:
     raise SystemExit(code)
 
 
-def lookup_pr(repo: str, sha: str, token: str) -> dict | None:
+def github_get(path: str, token: str, opener=urllib.request.urlopen) -> object:
     request = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/commits/{sha}/pulls",
+        f"https://api.github.com/{path}",
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
@@ -55,21 +54,107 @@ def lookup_pr(repo: str, sha: str, token: str) -> dict | None:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            pulls = json.load(response)
+        with opener(request, timeout=30) as response:
+            return json.load(response)
     except urllib.error.HTTPError as error:
-        print(f"commit pulls {error.code}", file=sys.stderr)
-        return None
+        raise Deferred(f"pull request lookup answered {error.code}") from None
     except (OSError, http.client.HTTPException, ValueError) as error:
-        # The notice still goes out; it only loses the pull request fields.
-        print(f"commit pulls {type(error).__name__}", file=sys.stderr)
+        raise Deferred(f"pull request lookup failed ({type(error).__name__})") from None
+
+
+def is_open_head(pr: object, repo: str, sha: str) -> bool:
+    if not isinstance(pr, dict) or pr.get("state") != "open":
+        return False
+    head, base = pr.get("head") or {}, pr.get("base") or {}
+    return (
+        head.get("sha") == sha
+        and (head.get("repo") or {}).get("full_name") == repo
+        and (base.get("repo") or {}).get("full_name") == repo
+    )
+
+
+def associated_numbers(raw: str) -> list[int]:
+    """The pull request numbers GitHub put on the watched run."""
+    try:
+        entries = json.loads(raw or "[]")
+        if entries is None:
+            return []
+        numbers = [entry["number"] for entry in entries]
+    except (ValueError, TypeError, KeyError):
+        raise Deferred("the run's pull request association is unreadable") from None
+    if not all(isinstance(n, int) and n > 0 for n in numbers):
+        raise Deferred("the run's pull request association is unreadable")
+    return sorted(set(numbers))
+
+
+def resolve_pr(workflow: str, event: str, branch: str, repo: str, sha: str, associated: str, get) -> dict | None:
+    """Return the one pull request of this notice, None for a notice without one, or raise Deferred."""
+    if workflow == RELEASE_WORKFLOW:
         return None
-    return select_open_pr(pulls, sha)
+    main_push = event == "push" and branch == DEFAULT_BRANCH
+    numbers = associated_numbers(associated)
+    if numbers:
+        found = [pr for pr in (get(f"repos/{repo}/pulls/{n}") for n in numbers) if is_open_head(pr, repo, sha)]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise Deferred("more than one open pull request has this head")
+        if not main_push:
+            raise Deferred("the associated pull request is not open at this head")
+    pulls = get(f"repos/{repo}/commits/{sha}/pulls?per_page={PAGE}")
+    if not isinstance(pulls, list) or len(pulls) >= PAGE:
+        raise Deferred("the commit's pull request list is unusable")
+    found = [pr for pr in pulls if is_open_head(pr, repo, sha)]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise Deferred("more than one open pull request has this head")
+    if main_push:
+        return None
+    raise Deferred("no open pull request has this head")
+
+
+def completed_time(value: str) -> datetime:
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise Deferred("the run's completion time is unreadable") from None
+
+
+def expired(completed: datetime, now: datetime) -> bool:
+    return now - completed >= RECEIPT_WINDOW
+
+
+def envelope(env: dict, pr: dict | None) -> bytes:
+    """The body depends only on the watched run and its pull request, so a re-run repeats it."""
+    pr = pr or {}
+    payload = {
+        "type": "ci-run-completed",
+        "occurredAt": env["COMPLETED_AT"],
+        "data": {
+            "repo": env["REPO"],
+            "workflow": env.get("WORKFLOW") or "",
+            "conclusion": env.get("CONCLUSION") or "",
+            "html_url": env.get("HTML_URL") or "",
+            "run_id": env.get("RUN_ID") or "",
+            "sha": env["SHA"],
+            "event": env.get("EVENT_NAME") or "",
+            "actor": env.get("ACTOR") or "",
+            "head_branch": env.get("HEAD_BRANCH") or "",
+            "pr_number": pr.get("number"),
+            "pr_url": pr.get("html_url"),
+            "pr_author": (pr.get("user") or {}).get("login"),
+        },
+    }
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode()
 
 
 ACCEPTED = (200, 202)  # 202: saved by the receiver. 200: it already had this delivery id.
 TRANSIENT = (429, 502, 503, 504)
-RETRY_DELAYS = (5, 15, 45)  # seconds before attempts 2, 3 and 4
+# Retries stay off until a re-run of this repository's sender is seen to start no
+# second turn on the live receiver (#29). Then: RETRY_DELAYS = RETRY_SCHEDULE.
+RETRY_SCHEDULE = (5, 15, 45)  # seconds before attempts 2, 3 and 4
+RETRY_DELAYS: tuple = ()
 
 
 def signed_request(url: str, secret: str, delivery: str, body: bytes, timestamp: str) -> urllib.request.Request:
@@ -180,7 +265,7 @@ def _self_test_delivery() -> None:
                 return _Answer(status)
             raise urllib.error.HTTPError(url, int(step), "no", None, None)
 
-        result = deliver(url, secret, delivery, body, opener=opener, sleep=waits.append, clock=lambda: next(ticks), delays=(5, 15, 45))
+        result = deliver(url, secret, delivery, body, opener=opener, sleep=waits.append, clock=lambda: next(ticks), delays=RETRY_SCHEDULE)
         return result, seen, runs, waits
 
     result, seen, runs, waits = run(["eof-before", "accept"])
@@ -205,6 +290,73 @@ def _self_test_delivery() -> None:
         die("self-test: certificate failure is not retried")
 
 
+def _self_test_pull_request() -> None:
+    repo, sha = "o/name", "abc"
+
+    def pr(number, state="open", head=sha, head_repo=repo):
+        return {"number": number, "state": state, "html_url": f"u{number}", "user": {"login": f"a{number}"},
+                "head": {"sha": head, "repo": {"full_name": head_repo}}, "base": {"repo": {"full_name": repo}}}
+
+    def run(associated, listed=(), by_number=None, workflow="CI", event="pull_request", branch="topic"):
+        def get(path):
+            if path.startswith(f"repos/{repo}/pulls/"):
+                return (by_number or {})[int(path.rsplit("/", 1)[1])]
+            return list(listed)
+
+        try:
+            found = resolve_pr(workflow, event, branch, repo, sha, json.dumps([{"number": n} for n in associated]), get)
+        except Deferred:
+            return "deferred"
+        return None if found is None else found["number"]
+
+    both = {1: pr(1), 2: pr(2)}
+    if run([1], by_number=both) != 1:
+        die("self-test: the associated pull request")
+    if run([1, 2], by_number=both) != "deferred" or run([], listed=[pr(1), pr(2)]) != "deferred":
+        die("self-test: two pull requests sharing a head are deferred")
+    for stale in (pr(1, state="closed"), pr(1, head="old"), pr(1, head_repo="fork/name")):
+        if run([1], listed=[pr(2)], by_number={1: stale}) != "deferred" or run([], listed=[stale]) != "deferred":
+            die("self-test: an unverified pull request is deferred")
+    if run([], listed=[pr(3)]) != 3:
+        die("self-test: a unique match without an association")
+    if run([]) != "deferred":
+        die("self-test: a pull request run without a match")
+    if run([], event="push", branch="main") is not None:
+        die("self-test: a main push without a pull request")
+    if run([], event="push", branch="topic") != "deferred":
+        die("self-test: only main may have no pull request")
+    if run([], workflow=RELEASE_WORKFLOW, event="push", branch="0.1.0") is not None:
+        die("self-test: a release notice names no pull request")
+
+    def unreachable(request, timeout):
+        raise urllib.error.URLError(ssl.SSLEOFError("eof"))
+
+    def refused(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 502, "no", None, None)
+
+    for opener in (unreachable, refused):
+        for event, branch in (("pull_request", "topic"), ("push", "main")):
+            try:
+                resolve_pr("CI", event, branch, repo, sha, "[]", lambda path: github_get(path, "t", opener=opener))
+                die("self-test: a failed lookup is deferred")
+            except Deferred:
+                pass
+
+
+def _self_test_age() -> None:
+    done = completed_time("2026-01-01T00:00:00Z")
+    if expired(done, done + RECEIPT_WINDOW - timedelta(seconds=1)) or not expired(done, done + RECEIPT_WINDOW):
+        die("self-test: seven day cutoff")
+    env = {"REPO": "o/name", "SHA": "abc", "COMPLETED_AT": "2026-01-01T00:00:00Z", "RUN_ID": "12"}
+    if envelope(env, None) != envelope(env, None) or b'"occurredAt":"2026-01-01T00:00:00Z"' not in envelope(env, None):
+        die("self-test: a re-run repeats the body and the completion time")
+    try:
+        completed_time("")
+        die("self-test: a missing completion time is deferred")
+    except Deferred:
+        pass
+
+
 def cmd_self_test() -> None:
     if delivery_id("o/name", "12", "1") != "ci.name.12.1" or delivery_id("o/name", "12", "2") == "ci.name.12.1":
         die("self-test: delivery id")
@@ -214,18 +366,11 @@ def cmd_self_test() -> None:
             die("self-test: delivery id accepted a missing number")
         except ValueError:
             pass
-    sha = "abc"
-    merged = {"state": "closed", "number": 882, "head": {"sha": sha}, "user": {"login": "old"}}
-    live = {"state": "open", "number": 883, "head": {"sha": sha}, "user": {"login": "kazetsukaiyuni"}}
-    other = {"state": "open", "number": 884, "head": {"sha": "other"}, "user": {"login": "nope"}}
-    chosen = select_open_pr([merged, other, live], sha)
-    if chosen is None or chosen["number"] != 883:
-        die("self-test: open head should win over a merged pull request")
-    if select_open_pr([merged], sha) is not None:
-        die("self-test: a merged pull request is not the notice target")
-    if select_open_pr([], sha) is not None:
-        die("self-test: empty lookup")
+    _self_test_pull_request()
+    _self_test_age()
     _self_test_delivery()
+    if RETRY_DELAYS:
+        die("self-test: retries stay off until the replay proof")
     print("self-test OK")
 
 
@@ -235,33 +380,29 @@ def cmd_run() -> None:
     if not url or not secret:
         die("missing OPENBOT_WEBHOOK_URL or OPENBOT_SIGNING_SECRET")
 
-    repo = os.environ["REPO"]
-    sha = os.environ["SHA"]
-    pr = lookup_pr(repo, sha, os.environ["GH_TOKEN"])
-    pr_number = None if pr is None else pr.get("number")
-    pr_url = None if pr is None else pr.get("html_url")
-    user = {} if pr is None else (pr.get("user") or {})
-    pr_author = user.get("login")
-    payload = {
-        "type": "ci-run-completed",
-        "occurredAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "data": {
-            "repo": repo,
-            "workflow": os.environ.get("WORKFLOW") or "",
-            "conclusion": os.environ.get("CONCLUSION") or "",
-            "html_url": os.environ.get("HTML_URL") or "",
-            "run_id": os.environ.get("RUN_ID") or "",
-            "sha": sha,
-            "event": os.environ.get("EVENT_NAME") or "",
-            "actor": os.environ.get("ACTOR") or "",
-            "head_branch": os.environ.get("HEAD_BRANCH") or "",
-            "pr_number": pr_number,
-            "pr_url": pr_url,
-            "pr_author": pr_author,
-        },
-    }
-    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode()
-    delivery = delivery_id(repo, os.environ.get("RUN_ID") or "", os.environ.get("RUN_ATTEMPT") or "")
+    env = dict(os.environ)
+    repo = env["REPO"]
+    delivery = delivery_id(repo, env.get("RUN_ID") or "", env.get("RUN_ATTEMPT") or "")
+    try:
+        completed = completed_time(env.get("COMPLETED_AT") or "")
+        if expired(completed, datetime.now(timezone.utc)):
+            print(json.dumps({"skipped": "completed seven days ago or earlier", "delivery": delivery}))
+            return
+        pr = resolve_pr(
+            env.get("WORKFLOW") or "",
+            env.get("EVENT_NAME") or "",
+            env.get("HEAD_BRANCH") or "",
+            repo,
+            env["SHA"],
+            env.get("PULL_REQUESTS") or "[]",
+            lambda path: github_get(path, env["GH_TOKEN"]),
+        )
+    except Deferred as reason:
+        print(json.dumps({"deferred": str(reason), "delivery": delivery}))
+        print("::error::GitBot notice deferred and not sent. TechOps checks the match, then re-runs this job.")
+        sys.exit(3)
+    body = envelope(env, pr)
+    pr_author = None if pr is None else (pr.get("user") or {}).get("login")
     # Neither value is secret. They match this send to the receiver's receipt, also when it fails.
     sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(json.dumps({"delivery": delivery, "sentAt": sent_at}), flush=True)
@@ -274,7 +415,7 @@ def cmd_run() -> None:
                 "sentAt": sent_at,
                 "attempts": attempts,
                 "repo": repo,
-                "conclusion": payload["data"]["conclusion"],
+                "conclusion": env.get("CONCLUSION") or "",
                 "pr_author": pr_author,
             }
         )
