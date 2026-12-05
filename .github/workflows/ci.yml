@@ -32,6 +32,8 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
+      - name: Notifier self-test
+        run: python3 .github/scripts/ci_notify_openbot.py --self-test
       - name: Release check unit tests
         working-directory: .github/release
         run: python3 -m unittest check_release_test
