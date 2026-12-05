@@ -18,8 +18,12 @@ import urllib.error
 import urllib.request
 from typing import Protocol
 
-REGISTRY_URL = "https://maven.pkg.github.com/kazetsukaimiko/iclient"
-ENVIRONMENT_PATH = "/repos/kazetsukaimiko/iclient/environments/packages"
+# The repository is moving to the organization. The job publishes to whichever of the two it runs in.
+REPOSITORIES = ("kazetsukaimiko/iclient", "lonewatt/iclient")
+_RUNNING_IN = os.environ.get("GITHUB_REPOSITORY", "")
+REPOSITORY = _RUNNING_IN if _RUNNING_IN in REPOSITORIES else REPOSITORIES[0]
+REGISTRY_URL = f"https://maven.pkg.github.com/{REPOSITORY}"
+ENVIRONMENT_PATH = f"/repos/{REPOSITORY}/environments/packages"
 TAG_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 SOLE_REVIEWER = "kazetsukaimiko"
 MODULES = (
