@@ -4,9 +4,11 @@
 A CI notice names a pull request only when GitHub confirms exactly one open pull
 request of this repository with this commit as its head: the one the run is
 associated with, or else the only one found for the commit. A push to main with
-no such pull request names none. A release run names none. Anything ambiguous,
-and any failed lookup, is deferred: the job fails and nothing is sent, so the
-delivery id is still unused when the sender job is re-run.
+no such pull request names none. A release run names none. A pull request run that
+GitHub shows no open pull request for at this commit is superseded: the job
+passes and nothing is sent. Anything ambiguous, and any failed or unreadable
+lookup, is deferred: the job fails and nothing is sent, so the delivery id is
+still unused when the sender job is re-run.
 
 One notice has one delivery id and one body, both taken from the watched run and
 its completion time. A run that completed seven days ago or earlier is skipped,
@@ -36,6 +38,10 @@ PAGE = 100
 
 class Deferred(Exception):
     """The notice cannot be sent truthfully yet. The message holds no response body."""
+
+
+class Superseded(Exception):
+    """GitHub answered: no open pull request has this head any more, so nobody waits on the run."""
 
 
 def die(message: str, code: int = 2) -> None:
@@ -73,6 +79,15 @@ def is_open_head(pr: object, repo: str, sha: str) -> bool:
     )
 
 
+def readable(pr: object) -> dict:
+    """A pull request answer that can be judged, so a malformed one is never read as superseded."""
+    if isinstance(pr, dict) and isinstance(pr.get("state"), str):
+        head = pr.get("head")
+        if isinstance(head, dict) and isinstance(head.get("sha"), str):
+            return pr
+    raise Deferred("a pull request lookup answer is unreadable")
+
+
 def associated_numbers(raw: str) -> list[int]:
     """The pull request numbers GitHub put on the watched run."""
     try:
@@ -88,29 +103,35 @@ def associated_numbers(raw: str) -> list[int]:
 
 
 def resolve_pr(workflow: str, event: str, branch: str, repo: str, sha: str, associated: str, get) -> dict | None:
-    """Return the one pull request of this notice, None for a notice without one, or raise Deferred."""
+    """Return the one pull request of this notice or None for a notice without one.
+
+    Raise Superseded when there is nobody to tell, Deferred when that cannot be established.
+    """
     if workflow == RELEASE_WORKFLOW:
         return None
     main_push = event == "push" and branch == DEFAULT_BRANCH
     numbers = associated_numbers(associated)
     if numbers:
-        found = [pr for pr in (get(f"repos/{repo}/pulls/{n}") for n in numbers) if is_open_head(pr, repo, sha)]
+        answers = [readable(get(f"repos/{repo}/pulls/{n}")) for n in numbers]
+        found = [pr for pr in answers if is_open_head(pr, repo, sha)]
         if len(found) == 1:
             return found[0]
         if found:
             raise Deferred("more than one open pull request has this head")
-        if not main_push:
-            raise Deferred("the associated pull request is not open at this head")
     pulls = get(f"repos/{repo}/commits/{sha}/pulls?per_page={PAGE}")
     if not isinstance(pulls, list) or len(pulls) >= PAGE:
         raise Deferred("the commit's pull request list is unusable")
-    found = [pr for pr in pulls if is_open_head(pr, repo, sha)]
-    if len(found) == 1:
-        return found[0]
-    if found:
+    found = [pr for pr in map(readable, pulls) if is_open_head(pr, repo, sha)]
+    if len(found) > 1:
         raise Deferred("more than one open pull request has this head")
+    if found:
+        if numbers and not main_push:
+            raise Deferred("the open pull request at this head is not the associated one")
+        return found[0]
     if main_push:
         return None
+    if event == "pull_request":
+        raise Superseded
     raise Deferred("no open pull request has this head")
 
 
@@ -307,6 +328,8 @@ def _self_test_pull_request() -> None:
             found = resolve_pr(workflow, event, branch, repo, sha, json.dumps([{"number": n} for n in associated]), get)
         except Deferred:
             return "deferred"
+        except Superseded:
+            return "superseded"
         return None if found is None else found["number"]
 
     both = {1: pr(1), 2: pr(2)}
@@ -315,11 +338,16 @@ def _self_test_pull_request() -> None:
     if run([1, 2], by_number=both) != "deferred" or run([], listed=[pr(1), pr(2)]) != "deferred":
         die("self-test: two pull requests sharing a head are deferred")
     for stale in (pr(1, state="closed"), pr(1, head="old"), pr(1, head_repo="fork/name")):
-        if run([1], listed=[pr(2)], by_number={1: stale}) != "deferred" or run([], listed=[stale]) != "deferred":
-            die("self-test: an unverified pull request is deferred")
+        if run([1], by_number={1: stale}) != "superseded" or run([], listed=[stale]) != "superseded":
+            die("self-test: a closed or moved-on pull request run is skipped")
+        if run([1], listed=[pr(2)], by_number={1: stale}) != "deferred":
+            die("self-test: another open pull request than the associated one is deferred")
+    for broken in (None, {}, {"state": "open"}):
+        if run([1], by_number={1: broken}) != "deferred" or run([], listed=[broken]) != "deferred":
+            die("self-test: an unreadable answer is deferred")
     if run([], listed=[pr(3)]) != 3:
         die("self-test: a unique match without an association")
-    if run([]) != "deferred":
+    if run([]) != "superseded":
         die("self-test: a pull request run without a match")
     if run([], event="push", branch="main") is not None:
         die("self-test: a main push without a pull request")
@@ -397,6 +425,9 @@ def cmd_run() -> None:
             env.get("PULL_REQUESTS") or "[]",
             lambda path: github_get(path, env["GH_TOKEN"]),
         )
+    except Superseded:
+        print(json.dumps({"skipped": "superseded", "delivery": delivery}))
+        return
     except Deferred as reason:
         print(json.dumps({"deferred": str(reason), "delivery": delivery}))
         print("::error::GitBot notice deferred and not sent. TechOps checks the match, then re-runs this job.")
